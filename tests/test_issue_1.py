@@ -1,8 +1,10 @@
 import ast
 import json
+import os
 import re
 import sys
 import tempfile
+import uuid
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -14,7 +16,6 @@ from ics_create import Icswriter  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CALENDER_PATH = ROOT / "calender.json"
-SCRATCH_BASE = Path(r"F:\DeepSeek WOKR\work\pytest-scratch-lunar")
 
 # 29 complete ordinary lunar months restored into calender.json.
 # Each of these (year, month) pairs is the ordinary month sharing its number with
@@ -49,16 +50,70 @@ def dtstarts(ics_text):
     return re.findall(r"(?m)^DTSTART;VALUE=DATE:(\d{8})$", ics_text)
 
 
+def _pick_scratch_base(root: Path) -> Path:
+    # Prefer TEMP/TMP/system temp outside the repo. Probe real single os.mkdir plus
+    # file creation (never mkdtemp, whose Windows PermissionError path retries 10000
+    # times, and never os.access which misses NTFS ACLs); fall back to repo parent.
+    candidates = [
+        os.environ.get("TEMP"),
+        os.environ.get("TMP"),
+        tempfile.gettempdir(),
+        os.environ.get("TMPDIR"),
+        str(Path.home() / "AppData" / "Local" / "Temp") if os.name == "nt" else "/tmp",
+        str(Path.home()),
+        str(root.resolve().parent),
+    ]
+    root_res = root.resolve()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            p = Path(candidate).expanduser().resolve()
+        except OSError:
+            continue
+        if p == root_res or root_res in p.parents or not p.is_dir():
+            continue
+        probe_dir = p / ("lunar_probe_" + uuid.uuid4().hex)
+        try:
+            os.mkdir(probe_dir)
+            probe_file = probe_dir / "probe.tmp"
+            fd = os.open(str(probe_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, b"ok")
+            finally:
+                os.close(fd)
+            os.unlink(str(probe_file))
+            os.rmdir(str(probe_dir))
+            return p
+        except OSError:
+            try:
+                if (probe_dir / "probe.tmp").exists():
+                    os.unlink(str(probe_dir / "probe.tmp"))
+                if probe_dir.exists():
+                    os.rmdir(str(probe_dir))
+            except OSError:
+                pass
+            continue
+    raise RuntimeError("no external temporary directory available")
+
+
 @pytest.fixture
 def tmp_path():
-    # pytest's default basetemp fell back to the repository cwd on this machine,
-    # so explicitly isolate scratch .ics output outside the repository and clean
-    # it up after each test.
-    SCRATCH_BASE.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="case_", dir=str(SCRATCH_BASE)) as directory:
-        path = Path(directory)
-        assert ROOT not in path.parents
+    # Explicit dir= keeps .ics outside the repository on any platform, never fixed
+    # drive letters and never relying on an unprefixed gettempdir() result.
+    base = _pick_scratch_base(ROOT)
+    repo_ics_before = {p.resolve() for p in ROOT.rglob("*.ics")}
+    with tempfile.TemporaryDirectory(prefix="lunar_issue1_", dir=str(base)) as directory:
+        path = Path(directory).resolve()
+        assert path != ROOT.resolve() and ROOT.resolve() not in path.parents
         yield path
+        # Confirm .ics files were really produced inside tmp_path before cleanup.
+        generated_ics = list(path.rglob("*.ics"))
+        assert generated_ics, "Expected test to generate .ics inside isolated tmp_path"
+        assert all(p.is_file() and p.stat().st_size > 0 for p in generated_ics)
+    # TemporaryDirectory has removed the whole directory tree on context exit.
+    assert not path.exists()
+    assert {p.resolve() for p in ROOT.rglob("*.ics")} == repo_ics_before
 
 
 @pytest.fixture(scope="module")
@@ -207,7 +262,41 @@ def test_issue_1_original_months_no_regression(tmp_path, calendar_data):
     assert not (tmp_path / "may" / "非法日.ics").exists()
 
 
+def test_issue_1_2057_month12_internal_gap_days_7_8_9_run(tmp_path, calendar_data):
+    # Original 2057["12"] lacked keys "7"/"8"/"9" between "6" (20571231) and
+    # "10" (20580104). Default Icswriter() uses year=50 -> range(2021, 2071),
+    # which covers lunar year 2057 month 12 directly through the real run().
+    expected_at_2057 = {7: "20580101", 8: "20580102", 9: "20580103"}
+    block = calendar_data["2057"]["12"]
+    assert list(block.keys()) == [str(d) for d in range(1, 30)]
+    assert len(block) == 29
+    assert [block[str(d)] for d in range(6, 11)] == [
+        "20571231", "20580101", "20580102", "20580103", "20580104",
+    ]
+
+    for day_num, expected_solar in expected_at_2057.items():
+        assert block[str(day_num)] == lunar_solar(2057, 12, day_num) == expected_solar
+        ics = Icswriter(file_loc=str(CALENDER_PATH), save_dir=str(tmp_path / f"dec_d{day_num}"))
+        assert ics.year == 50
+        assert ics.run(f"腊月{day_num}", 12, day_num) is None
+        path = tmp_path / f"dec_d{day_num}" / f"腊月{day_num}.ics"
+        assert tmp_path.resolve() in path.resolve().parents
+        assert ROOT.resolve() not in path.resolve().parents
+        text = path.read_text(encoding="utf-8")
+        dates = dtstarts(text)
+        assert dates == [calendar_data[str(y)]["12"][str(day_num)] for y in range(2021, 2071)]
+        assert dates == [lunar_solar(y, 12, day_num) for y in range(2021, 2071)]
+        assert len(dates) == 50
+        assert dates[2057 - 2021] == expected_solar
+        assert text.count("BEGIN:VEVENT\n") == 50
+        assert f"DTSTART;VALUE=DATE:{expected_solar}\n" in text
+        # Adjacent days 6 and 10 values of that same lunar month must not substitute these days.
+        assert "20571231" not in dates
+        assert "20580104" not in dates
+
+
 def test_issue_1_coverage_boundaries_and_generator_dependencies_unchanged(calendar_data):
+    ics_before = {p.resolve() for p in ROOT.rglob("*.ics")}
     data = calendar_data
     assert list(data.keys()) == [str(y) for y in range(2020, 2100)]
     assert list(data["2025"].keys()) == [str(m) for m in range(1, 13)]
@@ -258,5 +347,5 @@ def test_issue_1_coverage_boundaries_and_generator_dependencies_unchanged(calend
     assert "for i in range(2021, 2021 + self.year):" in source
     assert "data = self.jsondata[str(i)][str(month)][str(day)]" in source
 
-    # No .ics files leaked into the repository directory.
-    assert list(ROOT.rglob("*.ics")) == []
+    # No .ics files leaked into the repository during this test (allow pre-existing ones).
+    assert {p.resolve() for p in ROOT.rglob("*.ics")} == ics_before
